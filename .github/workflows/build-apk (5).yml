@@ -1,0 +1,137 @@
+name: Build Koraan APK
+
+# ব্যবহারের নিয়ম:
+# ১) এই ফাইলটি রিপোতে .github/workflows/build-apk.yml নামে রাখুন (একবারই)।
+# ২) প্রজেক্টের জিপ ফাইলটি রিপোর মূল ফোল্ডারে আপলোড করে Commit করুন।
+# ৩) Actions ট্যাবে বিল্ড চলবে; শেষে Releases থেকে Koraan.apk নামান।
+# জিপ আপলোড না করে সরাসরি প্রজেক্টের ফাইল (package.json, www/ ইত্যাদি) রাখলেও চলবে।
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - '*.zip'
+      - '**/*.zip'
+      - 'package.json'
+      - 'www/**'
+      - 'capacitor.config.json'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: জিপ খুঁজে আনজিপ করা এবং প্রজেক্ট ফোল্ডার ঠিক করা
+        id: src
+        shell: bash
+        run: |
+          set -e
+          # সর্বশেষ কমিটে আসা জিপ আগে, না থাকলে রিপোর যেকোনো জিপ
+          ZIP=$(git -c core.quotepath=false log -1 --name-only --pretty=format: | grep -i '\.zip$' | head -n1 || true)
+          if [ -z "$ZIP" ]; then
+            ZIP=$(git -c core.quotepath=false ls-files | grep -i '\.zip$' | head -n1 || true)
+          fi
+          if [ -n "$ZIP" ]; then
+            echo "আনজিপ হচ্ছে: $ZIP"
+            rm -rf _src && mkdir _src
+            unzip -q -o "$ZIP" -d _src
+            ROOT=_src
+          else
+            ROOT=.
+          fi
+          # সবচেয়ে ওপরের (ছোট পাথের) package.json-ই প্রজেক্টের মূল ফোল্ডার
+          PKG=$(find "$ROOT" -maxdepth 5 -name package.json -not -path '*/node_modules/*' | awk '{print length, $0}' | sort -n | head -n1 | cut -d' ' -f2-)
+          if [ -z "$PKG" ]; then
+            echo "::error::package.json পাওয়া যায়নি। প্রজেক্টের জিপ ফাইলটি রিপোর মূল ফোল্ডারে আপলোড করুন।"
+            exit 1
+          fi
+          DIR=$(dirname "$PKG")
+          if [ ! -f "$DIR/www/index.html" ]; then
+            echo "::error::$DIR/www/index.html পাওয়া যায়নি। জিপের ভেতরে www ফোল্ডার থাকতে হবে।"
+            exit 1
+          fi
+          echo "প্রজেক্ট ফোল্ডার: $DIR"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Android SDK লাইসেন্স গ্রহণ
+        shell: bash
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+
+      - name: প্যাকেজ ইনস্টল
+        working-directory: ${{ steps.src.outputs.dir }}
+        run: npm install --no-audit --no-fund --legacy-peer-deps
+
+      - name: অ্যান্ড্রয়েড প্ল্যাটফর্ম যোগ
+        working-directory: ${{ steps.src.outputs.dir }}
+        run: |
+          if [ ! -d android ]; then npx cap add android; fi
+
+      - name: Manifest ঠিক করা (বাংলা ভয়েস ও ইন্টারনেট অনুমতি)
+        working-directory: ${{ steps.src.outputs.dir }}
+        run: |
+          M=android/app/src/main/AndroidManifest.xml
+          if ! grep -q TTS_SERVICE "$M"; then
+            sed -i 's#</manifest>#    <queries>\n        <intent>\n            <action android:name="android.intent.action.TTS_SERVICE" />\n        </intent>\n    </queries>\n</manifest>#' "$M"
+          fi
+          if ! grep -q 'android.permission.INTERNET' "$M"; then
+            sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET" />\n    <application#' "$M"
+          fi
+          grep -n -E "INTERNET|TTS_SERVICE" "$M" || true
+
+      - name: আইকন ও স্প্ল্যাশ তৈরি (ব্যর্থ হলেও বিল্ড চলবে)
+        working-directory: ${{ steps.src.outputs.dir }}
+        continue-on-error: true
+        run: |
+          if [ -f resources/logo.svg ]; then
+            node scripts/make-icons.js
+            npx capacitor-assets generate --android
+          fi
+
+      - name: ওয়েব ফাইল সিঙ্ক
+        working-directory: ${{ steps.src.outputs.dir }}
+        run: npx cap sync android
+
+      - name: APK বিল্ড
+        working-directory: ${{ steps.src.outputs.dir }}/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: APK সংগ্রহ
+        run: |
+          mkdir -p out
+          cp "${{ steps.src.outputs.dir }}/android/app/build/outputs/apk/debug/app-debug.apk" out/Koraan.apk
+          ls -lh out
+
+      - name: Artifact হিসেবে আপলোড
+        uses: actions/upload-artifact@v4
+        with:
+          name: Koraan-APK
+          path: out/Koraan.apk
+
+      - name: Releases-এ প্রকাশ
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-${{ github.run_number }}
+          name: কোরআন APK (বিল্ড ${{ github.run_number }})
+          body: ডাউনলোড করে ফোনে ইনস্টল করুন।
+          files: out/Koraan.apk
